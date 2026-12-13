@@ -1,0 +1,25 @@
+[Unit]
+Description=docs private (tailnet only)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=docs
+EnvironmentFile=/etc/docs/private.env
+Environment=BORG_BASE_DIR=/var/lib/docs/borg
+ExecStartPre=+/usr/bin/install -d -o docs -g docs -m 700 /dev/shm/docs
+ExecStart=/usr/local/bin/docs private
+Restart=on-failure
+
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+ReadWritePaths=/var/lib/docs /dev/shm/docs /var/lib/docs-drop
+
+[Install]
+WantedBy=multi-user.target

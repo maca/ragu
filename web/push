@@ -1,0 +1,13 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+host=$1
+dir=$(cd -- "$(dirname -- "$0")" && pwd)
+repo=$(cd -- "$dir/.." && pwd)
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+
+RAGU_HOME="$repo" nix run "$repo#ragu" -- export "$tmp/ragu.db"
+age -R "$dir/recipient.txt" -o "$tmp/ragu.db.age" "$tmp/ragu.db"
+ssh "$host" 'sudo -u docs tee /var/lib/docs/ragu.db.age.new >/dev/null' < "$tmp/ragu.db.age"
+ssh "$host" sudo -u docs mv /var/lib/docs/ragu.db.age.new /var/lib/docs/ragu.db.age

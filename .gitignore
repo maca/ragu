@@ -1,0 +1,31 @@
+*.db
+*.db-shm
+*.db-wal
+*.db-journal
+ragu.lock
+*.db.bak-*
+__pycache__/
+Documents/
+.cache/
+result
+roots
+mails
+omlx-key
+.DS_Store
+.stfolder/
+.stignore
+.pi/
+Organizar/
+Organizar.zip
+Mail/
+
+# graft's local graph cache — regenerable, not committed (run `graft build`).
+/graft/
+/web/docs
+
+# Decoded mail attachments dumped by a retired on-disk approach (851 MB).
+attachments-removed-*/
+# Borg/age secrets created next to web/push by web/README.md.
+web/identity*
+web/recipient.txt
+*.age

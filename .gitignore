@@ -14,7 +14,8 @@ omlx-key
 .DS_Store
 .stfolder/
 .stignore
-.pi/
+.pi/*
+!.pi/settings.json
 Organizar/
 Organizar.zip
 Mail/
@@ -29,3 +30,6 @@ attachments-removed-*/
 web/identity*
 web/recipient.txt
 *.age
+
+# Personal account and ACI for the Signal bridge (see src/pi-signal/config.example.json).
+src/pi-signal/config.json

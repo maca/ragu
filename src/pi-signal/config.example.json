@@ -1,0 +1,6 @@
+{
+  "account": "+49...",
+  "aci": "your-signal-aci-uuid",
+  "allow": ["your-signal-aci-uuid"],
+  "maxBytes": 52428800
+}

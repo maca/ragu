@@ -13,6 +13,7 @@
           pkgs = import nixpkgs { inherit system; };
           python = pkgs.python312.withPackages (p: [ p.pymupdf p.beautifulsoup4 p.markdownify ]);
           sqliteVec = "${pkgs.sqlite-vec}/lib/vec0${pkgs.stdenv.hostPlatform.extensions.sharedLibrary}";
+          piMonorepo = "${pkgs.pi-coding-agent}/lib/node_modules/pi-monorepo";
           ragu = pkgs.writeShellApplication {
             name = "ragu";
             runtimeInputs = [ python pkgs.pandoc pkgs.notmuch ];
@@ -46,27 +47,91 @@
               python -m unittest discover -s ${./tests} -p 'test_*.py'
             '';
           };
+          pi-signal = pkgs.writeShellApplication {
+            name = "pi-signal";
+            runtimeInputs = [ pkgs.nodejs pkgs.signal-cli ];
+            text = ''
+              exec node ${./src/pi-signal/daemon.ts} "$@"
+            '';
+          };
+          pi-signal-link = pkgs.writeShellApplication {
+            name = "pi-signal-link";
+            runtimeInputs = [ pkgs.nodejs pkgs.signal-cli pkgs.qrencode ];
+            text = ''
+              exec node ${./src/pi-signal/link.ts} "$@"
+            '';
+          };
+          signal-check = pkgs.runCommand "pi-signal-check" {
+            nativeBuildInputs = [ pkgs.nodejs pkgs.typescript ];
+          } ''
+            set -e
+            mkdir -p harness/src/pi-signal/tests harness/node_modules/@earendil-works
+            cp ${./src/pi-signal}/*.ts harness/src/pi-signal/
+            cp ${./src/pi-signal}/tests/*.mjs harness/src/pi-signal/tests/
+
+            # The extension imports pi's own types and typebox; both come from the
+            # pi monorepo in the store rather than from a lockfile of our own.
+            for entry in ${piMonorepo}/node_modules/*; do
+              name=$(basename "$entry")
+              [ "$name" = "@earendil-works" ] && continue
+              ln -s "$entry" "harness/node_modules/$name"
+            done
+            ln -s ${piMonorepo}/node_modules/@earendil-works/pi-ai harness/node_modules/@earendil-works/pi-ai
+            ln -s ${piMonorepo}/node_modules/@earendil-works/pi-tui harness/node_modules/@earendil-works/pi-tui
+            ln -s ${piMonorepo} harness/node_modules/@earendil-works/pi-coding-agent
+
+            cat > harness/tsconfig.json <<'EOF'
+            {
+              "compilerOptions": {
+                "target": "ES2022",
+                "lib": ["ES2023"],
+                "module": "ESNext",
+                "moduleResolution": "bundler",
+                "strict": true,
+                "noUnusedLocals": true,
+                "noEmit": true,
+                "skipLibCheck": true,
+                "allowImportingTsExtensions": true,
+                "typeRoots": ["${piMonorepo}/node_modules/@types"],
+                "types": ["node"],
+                "paths": {
+                  "@earendil-works/pi-coding-agent": ["${piMonorepo}/dist/index.d.ts"],
+                  "typebox": ["${piMonorepo}/node_modules/typebox/build/esm/index.d.mts"]
+                }
+              },
+              "include": ["src/pi-signal/*.ts"]
+            }
+            EOF
+            cd harness
+            tsc -p tsconfig.json
+            node --test src/pi-signal/tests/*.test.mjs
+            touch $out
+          '';
         in
-        f { inherit pkgs ragu agent unit-tests; });
+        f { inherit pkgs ragu agent unit-tests pi-signal pi-signal-link signal-check; });
     in
     {
-      packages = forAllSystems ({ ragu, agent, unit-tests, ... }: {
+      packages = forAllSystems ({ ragu, agent, unit-tests, pi-signal, pi-signal-link, signal-check, ... }: {
         default = ragu;
-        inherit ragu agent unit-tests;
+        inherit ragu agent unit-tests pi-signal pi-signal-link signal-check;
       });
 
-      apps = forAllSystems ({ ragu, agent, unit-tests, ... }: {
+      apps = forAllSystems ({ ragu, agent, unit-tests, pi-signal, pi-signal-link, signal-check, ... }: {
         default = { type = "app"; program = "${ragu}/bin/ragu"; };
         agent = { type = "app"; program = "${agent}/bin/agent"; };
         unit-tests = { type = "app"; program = "${unit-tests}/bin/unit-tests"; };
+        pi-signal = { type = "app"; program = "${pi-signal}/bin/pi-signal"; };
+        pi-signal-link = { type = "app"; program = "${pi-signal-link}/bin/pi-signal-link"; };
+        signal-check = { type = "app"; program = "${signal-check}"; };
       });
 
-      devShells = forAllSystems ({ pkgs, ragu, agent, unit-tests, ... }: {
+      devShells = forAllSystems ({ pkgs, ragu, agent, unit-tests, pi-signal, pi-signal-link, ... }: {
         default = pkgs.mkShell {
-          packages = [ ragu agent unit-tests pkgs.zsh pkgs.sqlite ];
+          packages = [ ragu agent unit-tests pi-signal pi-signal-link pkgs.nodejs pkgs.signal-cli pkgs.qrencode pkgs.zsh pkgs.sqlite ];
           shellHook = ''
             export XDG_CACHE_HOME="$PWD/.cache"
             export RAGU_HOME="$PWD"
+            export PI_SIGNAL_REPO="$PWD"
             [[ $- == *i* ]] && exec ${pkgs.zsh}/bin/zsh
           '';
         };

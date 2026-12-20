@@ -1,0 +1,5 @@
+{
+  "defaultProvider": "omlx-local",
+  "defaultModel": "Qwen4-35B-A3B-oQ8e-mtp",
+  "extensions": ["../src/pi-signal/signal.ts"]
+}

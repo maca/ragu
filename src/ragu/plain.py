@@ -4,8 +4,14 @@ pandoc runs with --sandbox: whatever a document or a mail links to, it reads
 nothing but its input.
 """
 import subprocess
+import unicodedata
 
 TIMEOUT = 120
+
+
+def visible(text):
+    return "".join(char for char in text if char in "\n\t" or
+                   unicodedata.category(char) not in {"Cc", "Cf", "Co", "Cn"})
 
 
 def plain(markdown):

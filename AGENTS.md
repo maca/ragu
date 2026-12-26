@@ -8,6 +8,7 @@ with:
     ragu ask documents "QUESTION"
     ragu ask mail "QUESTION"
     ragu read PATH
+    ragu summarize PATH
     ragu find "TEXT"
 
 - `ask` is the main entry and searches documents and mail together;
@@ -24,8 +25,9 @@ with:
   document's wording or language.
 - It prints JSON:
   `{"question": …, "documents": [{"rank", "score", "path", "kind",
-  "pages": [{"page", "score", "image", "source", "text"}]}]}`
-  — `kind` is `document`, `mail` or `attachment`. A mail carries `mail` (its
+  "summary", "pages": [{"page", "score", "image", "source", "text"}]}]}`
+  — `kind` is `document`, `mail` or `attachment`; `summary` is present once
+  ingest has summarized the document. A mail carries `mail` (its
   subject, sender, date, thread and mailboxes) and `attachments`, each with a
   path; its pages have text but no image. A document or attachment that came
   by mail carries `arrived_with`: the path, subject, sender and date of each
@@ -42,6 +44,8 @@ with:
   returned, with `removed` giving when it went and no `image` unless one was
   rendered before; say it is no longer on disk and where it was. In `read`, each
   of `paths` carries `removed` once it is gone.
+- A `summary` is model-written and can be wrong: use it only to choose what to
+  read, never answer or quote from it.
 - Read the text: it is the page's content. Open the page image only when a page
   has no text.
 - Answer only from what the pages show, citing file and page. Quote amounts,

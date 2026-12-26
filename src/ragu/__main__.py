@@ -1,12 +1,13 @@
 """Find personal documents by what their pages show.
 
     ragu ingest              bring the index in line with the document folders:
-                             file locations, one vector and one text per page
+                             locations, vectors and text per page, summaries
     ragu ask "QUESTION"      the documents most related to the question, with their
                              matching pages as images and text, as JSON
     ragu ask mail "Q"        the same, only mail and the attachments it carried
     ragu ask documents "Q"   the same, only documents filed under the roots
     ragu read PATH           one document's whole text as JSON, with its metadata
+    ragu summarize PATH      print a fresh summary without storing it
     ragu find "TEXT"         pages whose text matches exactly (FTS5 syntax:
                              "quoted phrases", AND OR NOT, wor*; words with
                              punctuation are searched exactly as printed)
@@ -16,10 +17,16 @@
 Questions may be in any language and as vague as you like. The folders to index
 are listed one per line in roots, the Maildirs in mails, next to ragu.db in
 $RAGU_HOME.
+
+Set RAGU_ASK_BYTES to a UTF-8 output budget (at least 1024) for one-line JSON
+that fits it, newline included. Documents are kept in rank order, with up to
+four pages and 2000 bytes of text per page; omissions and truncation are
+marked. Use ragu read PATH for a document's whole text.
 """
 import fcntl
 import json
 import os
+import re
 import sqlite3
 import sys
 import time
@@ -39,6 +46,13 @@ MAILS = HOME / "mails"
 RENDERS = Path(os.environ.get("XDG_CACHE_HOME", HOME / ".cache")) / "ragu"
 DOCUMENTS_PER_QUESTION = 20
 PAGES_SEARCHED = 80
+COMPACT_PAGES_PER_DOCUMENT = 4
+COMPACT_TEXT_BYTES = 2000
+COMPACT_SUMMARY_BYTES = 1000
+COMPACT_LIST_ENTRIES = 4
+SUMMARY_INPUT_BYTES = 24000
+SUMMARY_MAIL_BYTES = 1500
+MIN_ASK_BYTES = 1024
 FAILURES_SHOWN = 10
 SCOPES = {"mail": "mail", "mails": "mail",
           "document": "document", "documents": "document"}
@@ -122,29 +136,39 @@ def run_ingest():
               mail.order(conn, [row for row in waiting if row[2] != "file"])),
              ("ocr", run_read, [row for row in reading if row[2] == "file"]))
             if rows]
+    failures, crashed = [], []
     if not work:
         print("every page is embedded and read")
-        return
-    if any(title.startswith("embed") for title, _run, _rows in work):
-        models.require(models.EMBEDDER)
-        store.require_embedder(conn, models.EMBEDDER)
+    else:
+        if any(title.startswith("embed") for title, _run, _rows in work):
+            models.require(models.EMBEDDER)
+            store.require_embedder(conn, models.EMBEDDER)
+        for title, _run, rows in work:
+            phase(f"{title}  {len(rows):,} documents, "
+                  f"{sum(len(missing) for _d, _p, _k, missing in rows):,} pages")
+        bars = {title: Progress(title, sum(len(missing) for _d, _p, _k, missing in rows))
+                for title, _run, rows in work}
+        try:
+            for title, run, rows in work:
+                Progress.current = title
+                guard(run, rows, bars[title], failures, crashed)
+        finally:
+            Progress.finish()
 
-    failures, crashed = [], []
-    for title, _run, rows in work:
-        phase(f"{title}  {len(rows):,} documents, "
-              f"{sum(len(missing) for _d, _p, _k, missing in rows):,} pages")
-    bars = {title: Progress(title, sum(len(missing) for _d, _p, _k, missing in rows))
-            for title, _run, rows in work}
-    try:
-        for title, run, rows in work:
-            Progress.current = title
-            guard(run, rows, bars[title], failures, crashed)
-    finally:
-        Progress.finish()
+    summaries = prepare_summaries(conn)
+    if summaries:
+        models.require(models.SUMMARIZER)
+        phase(f"summary  {len(summaries):,} documents")
+        bar = Progress("summary", len(summaries))
+        try:
+            Progress.current = "summary"
+            guard(run_summaries, summaries, bar, failures, crashed)
+        finally:
+            Progress.finish()
     for failure in failures[:FAILURES_SHOWN]:
         print(f"not done, retried next time: {failure}")
     if len(failures) > FAILURES_SHOWN:
-        print(f"… and {len(failures) - FAILURES_SHOWN:,} more pages, retried next time")
+        print(f"… and {len(failures) - FAILURES_SHOWN:,} more items, retried next time")
     if crashed:
         raise crashed[0]
 
@@ -189,6 +213,21 @@ def prepare(conn, todo, have):
         missing = [number for number in sorted(wanted) if number not in done]
         if missing:
             work.append((digest, path, kind, missing))
+    return work
+
+
+def cleaned_document(conn, digest):
+    text = "\n\n".join(text for (text,) in conn.execute(
+        "SELECT text FROM texts WHERE hash=? ORDER BY page", (digest,)))
+    return cleaned(text)
+
+
+def prepare_summaries(conn):
+    work = []
+    for digest, path, kind in store.pending_summaries(conn, models.SUMMARIZER):
+        text = cleaned_document(conn, digest)
+        if kind != "mail" or len(text.encode()) > SUMMARY_MAIL_BYTES:
+            work.append((digest, path, clipped(text, SUMMARY_INPUT_BYTES)))
     return work
 
 
@@ -257,6 +296,20 @@ def run_read(work, bar, failures):
             bar.step(Path(path).name)
 
 
+def run_summaries(work, bar, failures):
+    conn = store.connect(DATABASE)
+    for digest, path, text in work:
+        try:
+            summary = models.summarize(text)
+        except Exception as exc:  # one refused document is retried, not fatal
+            failures.append(f"{path}: {exc}")
+        else:
+            if summary:
+                store.add_summary(conn, digest, models.SUMMARIZER, summary)
+                conn.commit()
+        bar.step(Path(path).name)
+
+
 def documents(hits):
     """Pages grouped by document, documents in the order of their best page; a
     document's pages are those among the closest PAGES_SEARCHED, and at least its
@@ -308,13 +361,95 @@ def provenance(rows):
     return found
 
 
+def clipped(text, size):
+    return text.encode()[:size].decode(errors="ignore")
+
+
+BORDER = re.compile(r"\+[-=: ]*\+(?:[-=: ]*\+)*")
+TABLE_RULE = re.compile(r":?-+:?")
+
+
+def cleaned(text):
+    """Markdown without grid-table padding, for display and model input."""
+    lines = []
+    for raw in text.splitlines():
+        line = re.sub(r"[ \t]+", " ", raw).strip()
+        if len(line) > 2 and BORDER.fullmatch(line):
+            continue
+        if len(line) > 1 and line.startswith("|") and line.endswith("|"):
+            cells = [cell.strip() for cell in re.split(r"(?<!\\)\|", line[1:-1])]
+            filled = [cell for cell in cells if cell]
+            if filled and all(TABLE_RULE.fullmatch(cell) for cell in filled):
+                continue
+            if not filled:
+                continue
+            line = "| " + " | ".join(filled) + " |"
+        if line or (lines and lines[-1]):
+            lines.append(line)
+    return "\n".join(lines).strip()
+
+
+def compact_json(answer):
+    return (json.dumps(answer, ensure_ascii=False, separators=(",", ":")) + "\n").encode()
+
+
+def compact(answer, budget):
+    documents = answer["documents"]
+    answer["documents_omitted"] = len(documents)  # reserve room while packing
+    kept = []
+    for document in documents:
+        if len(document.get("summary", "").encode()) > COMPACT_SUMMARY_BYTES:
+            document["summary"] = clipped(document["summary"], COMPACT_SUMMARY_BYTES)
+            document["summary_truncated"] = True
+        pages = document["pages"]
+        document["pages"] = pages[:COMPACT_PAGES_PER_DOCUMENT]
+        if len(pages) > COMPACT_PAGES_PER_DOCUMENT:
+            document["pages_omitted"] = len(pages) - COMPACT_PAGES_PER_DOCUMENT
+        for page in document["pages"]:
+            if "text" in page:
+                page["text"] = cleaned(page["text"])
+            if len(page.get("text", "").encode()) > COMPACT_TEXT_BYTES:
+                page["text"] = clipped(page["text"], COMPACT_TEXT_BYTES)
+                page["text_truncated"] = True
+        for key in ("attachments", "arrived_with"):
+            entries = document.get(key, [])
+            if len(entries) > COMPACT_LIST_ENTRIES:
+                document[key] = entries[:COMPACT_LIST_ENTRIES]
+                document[f"{key}_omitted"] = len(entries) - COMPACT_LIST_ENTRIES
+        if len(compact_json({**answer, "documents": kept + [document]})) > budget:
+            break
+        kept.append(document)
+    answer["documents"] = kept
+    if not kept and documents:
+        top = documents[0]
+        answer["documents"] = [{key: top[key] for key in ("rank", "path", "kind")}
+                               | {"details_omitted": True}]
+    answer["documents_omitted"] = len(documents) - len(answer["documents"])
+    if not answer["documents_omitted"]:
+        del answer["documents_omitted"]
+    if len(compact_json(answer)) > budget:
+        return {"error": "ask output did not fit; raise RAGU_ASK_BYTES"}
+    return answer
+
+
 def ask(question, scope=None):
+    budget = os.environ.get("RAGU_ASK_BYTES")
+    if budget is not None:
+        try:
+            budget = int(budget)
+        except ValueError:
+            budget = 0
+        if budget < MIN_ASK_BYTES:
+            raise SystemExit(f"RAGU_ASK_BYTES must be at least {MIN_ASK_BYTES}")
     conn = store.connect(DATABASE)
     store.require_embedder(conn, models.EMBEDDER)
     hits = store.nearest_pages(conn, models.embed_question(question), PAGES_SEARCHED, scope)
     answers = []
     for rank, ((path, digest, gone, kind), pages) in enumerate(documents(hits), 1):
         answer = {"rank": rank, "score": round(pages[0][1], 3), "path": path, "kind": kind}
+        summary = store.get_summary(conn, digest)
+        if summary:
+            answer["summary"] = summary
         if kind == "mail":
             row = conn.execute("SELECT subject, sender, sent, thread, mailboxes FROM mails "
                                "WHERE hash=?", (digest,)).fetchone()
@@ -342,7 +477,12 @@ def ask(question, scope=None):
                 page["source"], page["text"] = SOURCES[route], text
             answer["pages"].append(page)
         answers.append(answer)
-    print(json.dumps({"question": question, "documents": answers}, indent=2, ensure_ascii=False))
+    answer = {"question": question, "documents": answers}
+    if budget is not None:
+        answer = compact(answer, budget)
+        print(json.dumps(answer, ensure_ascii=False, separators=(",", ":")))
+    else:
+        print(json.dumps(answer, indent=2, ensure_ascii=False))
 
 
 def read(target):
@@ -367,6 +507,9 @@ def read(target):
         "text_pages": len(pages),
         "pages": pages,
     }
+    summary = store.get_summary(conn, found["hash"])
+    if summary:
+        answer["summary"] = summary
     if found["mail"]:
         (message_id, thread, subject, sender, recipients, sent,
          mailboxes, removed) = found["mail"]
@@ -404,6 +547,19 @@ def expression(query):
     return " ".join(out)
 
 
+def summarize(target):
+    conn = store.connect(DATABASE)
+    path = store.resolve(conn, target)
+    digest = store.document(conn, path)["hash"]
+    text = clipped(cleaned_document(conn, digest), SUMMARY_INPUT_BYTES)
+    if not text:
+        raise SystemExit(f"no text to summarize: {path}")
+    models.require(models.SUMMARIZER)
+    summary = models.summarize(text)
+    if summary:
+        print(summary)
+
+
 def export(path):
     store.export(DATABASE, path)
 
@@ -432,6 +588,8 @@ def main(argv):
         export(argv[1])
     elif len(argv) == 2 and argv[0] == "read":
         read(argv[1])
+    elif len(argv) == 2 and argv[0] == "summarize":
+        summarize(argv[1])
     elif argv and argv[0] == "find" and len(argv) in (2, 3):
         find(argv[1], int(argv[2]) if len(argv) == 3 else 20)
     elif len(argv) in (2, 3) and argv[0] == "ask":

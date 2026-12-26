@@ -31,6 +31,8 @@ from collections import Counter
 from email import policy
 from pathlib import Path
 
+from bs4 import BeautifulSoup
+
 from . import plain, store
 from .progress import Progress
 
@@ -45,6 +47,10 @@ UNSAFE = {"spam", "phishing"}
 SIGNATURES = ((b"%PDF", ".pdf"), (b"\x89PNG", ".png"), (b"\xff\xd8\xff", ".jpg"),
               (b"GIF8", ".gif"), (b"II*\x00", ".tiff"), (b"MM\x00*", ".tiff"))
 BMP_HEADERS = {12, 40, 52, 56, 64, 108, 124}
+HIDDEN_STYLE = re.compile(
+    r"(?:display\s*:\s*none|visibility\s*:\s*hidden|"
+    r"opacity\s*:\s*(?:0+(?:\.0*)?|\.0+))"
+    r"\s*(?:!important\s*)?(?:;|$)", re.IGNORECASE)
 
 
 def messages(root):
@@ -83,11 +89,21 @@ def parse(path):
     parts = list(parts_of(envelope))
     body = next((text for kind, text in bodies if kind == "text/plain"), None)
     if body is None:
-        body = next((plain.html(text) for kind, text in bodies if kind == "text/html"), "")
+        body = next((html_body(text) for kind, text in bodies if kind == "text/html"), "")
     return dict(subject=header(envelope, "subject"), sender=header(envelope, "from"),
                 recipients=header(envelope, "to"), sent=header(envelope, "date"),
                 message_id=strip(header(envelope, "message-id")),
-                thread=thread_root(envelope), body=body, parts=parts)
+                thread=thread_root(envelope), body=plain.visible(body), parts=parts)
+
+
+def html_body(html):
+    soup = BeautifulSoup(html, "html.parser")
+    for element in soup.find_all(hidden=True):
+        element.decompose()
+    for element in soup.find_all(style=True):
+        if HIDDEN_STYLE.search(element["style"]):
+            element.decompose()
+    return plain.html(str(soup))
 
 
 def parts_of(message):
@@ -128,7 +144,7 @@ def header(message, name):
             text = str(email.header.make_header(email.header.decode_header(raw)))
         except (ValueError, LookupError, UnicodeError):
             text = raw
-    return " ".join(text.split())
+    return " ".join(plain.visible(text).split())
 
 
 def thread_root(message):

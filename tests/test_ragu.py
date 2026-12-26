@@ -42,7 +42,7 @@ class Fixtures(unittest.TestCase):
         self.intake.mkdir()
         roots = base / "roots"
         roots.write_text(f"{self.docs}\n{self.intake}\n")
-        self.embedded, self.read = [], []
+        self.embedded, self.read, self.summarized = [], [], []
         self.mails = base / "mails"
         self.maildir = base / "Mail" / "fastmail"
         self.maildir.mkdir(parents=True)
@@ -53,6 +53,7 @@ class Fixtures(unittest.TestCase):
             mock.patch.object(models, "embed_text", self.fake_embed_text),
             mock.patch.object(models, "require", lambda model: None),
             mock.patch.object(models, "embed_page", self.fake_embed),
+            mock.patch.object(models, "request", self.fake_request),
             mock.patch.object(cli, "read_page", self.fake_read),
         ]
         for patch in patches:
@@ -99,9 +100,16 @@ class Fixtures(unittest.TestCase):
         self.embedded.append(png)
         return [1.0, float(len(self.embedded)), 0.0, 0.0]
 
+    def fake_request(self, path, payload):
+        self.assertEqual(path, "/chat/completions")
+        self.summarized.append(payload["messages"][1]["content"])
+        return {"choices": [{"finish_reason": "stop",
+                             "message": {"content": "A document summary."}}]}
+
     def ingest(self):
         self.embedded.clear()
         self.read.clear()
+        self.summarized.clear()
         output = io.StringIO()
         with redirect_stdout(output), redirect_stderr(io.StringIO()):
             cli.ingest()
@@ -116,7 +124,8 @@ class Fixtures(unittest.TestCase):
         with store.connect(cli.DATABASE) as conn:
             self.assertEqual(conn.execute("PRAGMA foreign_key_check").fetchall(), [])
             references = (("texts", "hash"), ("pages", "hash"), ("paths", "hash"),
-                          ("mails", "hash"), ("parts", "hash"), ("parts", "mail_hash"))
+                          ("mails", "hash"), ("summaries", "hash"),
+                          ("parts", "hash"), ("parts", "mail_hash"))
             for table, column in references:
                 count = conn.execute(f"SELECT COUNT(*) FROM {table} t WHERE NOT EXISTS "
                                      f"(SELECT 1 FROM documents d WHERE d.hash=t.{column})"
@@ -278,6 +287,44 @@ class MailTest(Fixtures):
                 "SELECT text FROM texts WHERE route='M'"))
         self.assertIn("Mietvertrag Wohnung", text)
         self.assertNotIn("tracker.example", text)
+
+    def test_html_body_drops_inline_hidden_text_without_touching_parts(self):
+        source_pdf = Path(self.tmp.name) / "invoice.pdf"
+        pdf(source_pdf, "Rechnung")
+        target = self.message("one:2,", html=True, body="""
+            <p>Visible body</p>
+            <div style="display:none">display secret</div>
+            <div style="visibility: hidden">visibility secret</div>
+            <div style="opacity: 0">opacity secret</div>
+            <div hidden>attribute secret</div>
+            <p style="opacity: 0.5">Half visible</p>
+            <p style="color: white">Colour only</p>
+            <style>.class-secret { display: none }</style>
+            <div class="class-secret">Stylesheet secret stays</div>
+        """, parts=[("Rechnung.pdf", source_pdf.read_bytes(), "application/pdf")])
+        found = mail.parse(target)
+        for text in ("Visible body", "Half visible", "Colour only", "Stylesheet secret stays"):
+            self.assertIn(text, found["body"])
+        for text in ("display secret", "visibility secret", "opacity secret",
+                     "attribute secret"):
+            self.assertNotIn(text, found["body"])
+        self.assertEqual([part["number"] for part in found["parts"]], [0])
+
+    def test_font_size_zero_layout_container_keeps_visible_children(self):
+        target = self.message("one:2,", html=True, body=(
+            '<div style="font-size:0px"><p style="font-size:14px">Visible invoice</p></div>'
+            '<div style="display:none">Hidden secret</div>'))
+        found = mail.parse(target)
+        self.assertIn("Visible invoice", found["body"])
+        self.assertNotIn("Hidden secret", found["body"])
+
+    def test_mail_text_drops_invisible_characters(self):
+        target = self.message(
+            "one:2,", subject="S\u200bubject",
+            body="A\u200bB\x07\u202e\ue000\u0378\U000e0041\tC\nD")
+        found = mail.parse(target)
+        self.assertEqual(found["subject"], "Subject")
+        self.assertEqual(found["body"], "AB\tC\nD\n")
 
     def test_an_attachment_is_one_document_however_many_mails_carry_it(self):
         self.use_maildir()
@@ -782,6 +829,44 @@ class EndpointTest(unittest.TestCase):
             self.post(f"unix://{self.socket}")
 
 
+class SummaryModelTest(unittest.TestCase):
+    def test_summary_request_disables_and_strips_thinking(self):
+        response = {"choices": [{"finish_reason": "stop", "message": {
+            "content": "<think>private reasoning</think>\nReceipt for €12."}}]}
+        with mock.patch.object(models, "SUMMARIZER", "test-summarizer"), \
+                mock.patch.object(models, "request", return_value=response) as request:
+            self.assertEqual(models.summarize("document text"), "Receipt for €12.")
+        request.assert_called_once_with("/chat/completions", {
+            "model": "test-summarizer", "max_tokens": 250, "temperature": 0,
+            "chat_template_kwargs": {"enable_thinking": False},
+            "messages": [{"role": "system", "content": models.SUMMARY_PROMPT},
+                         {"role": "user", "content": "document text"}],
+        })
+        self.assertNotIn("tools", request.call_args.args[1])
+
+    def test_summary_cleaning_removes_urls_invisible_characters_and_caps_bytes(self):
+        text = ("Title\u200b\u202e\ue000\u0378\x07: visible\n"
+                "Web: https://example.com/a www.example.com\n"
+                "Mail: mailto:user@example.com\n"
+                "Tab:\tkept")
+        self.assertEqual(models.clean_summary(text),
+                         "Title: visible\nWeb:\nMail:\nTab:\tkept")
+        self.assertEqual(models.clean_summary("https://example.com"), "")
+        self.assertEqual(len(models.clean_summary("€" * 1000).encode()),
+                         models.SUMMARY_BYTES)
+
+    def test_summary_cleaning_keeps_ordinary_colon_values(self):
+        text = "IBAN:DE89370400440532013000\nRef.:AB-1234\nTotal:950 EUR"
+        self.assertEqual(models.clean_summary(text), text)
+
+    def test_a_length_limited_summary_ends_at_the_last_full_sentence(self):
+        response = {"choices": [{"finish_reason": "length", "message": {
+            "content": "First sentence. Second sentence! An unfinished"}}]}
+        with mock.patch.object(models, "request", return_value=response):
+            self.assertEqual(models.summarize("document text"),
+                             "First sentence. Second sentence!")
+
+
 class IngestTest(Fixtures):
     def test_the_database_rejects_a_dangling_location(self):
         with store.connect(cli.DATABASE) as conn:
@@ -1077,6 +1162,255 @@ class IngestTest(Fixtures):
         self.assertEqual(len(images), 3)
         self.assertTrue(all(Path(image).exists() for image in images))
 
+    def test_ask_bytes_is_compact_and_keeps_the_best_documents(self):
+        hits = [(f"/docs/document-{document:02}.pdf", f"hash-{document}", None, page,
+                 (document * 10 + page) / 1000, "document")
+                for document in range(25) for page in range(1, 6)]
+        nearest = mock.Mock(return_value=hits)
+        with mock.patch.dict(os.environ, {"RAGU_ASK_BYTES": "12000"}), \
+                mock.patch.object(models, "embed_question", lambda q: [1.0, 0.0]), \
+                mock.patch.object(store, "require_embedder"), \
+                mock.patch.object(store, "nearest_pages", nearest), \
+                mock.patch.object(store, "arrived_with", lambda conn, digest: []), \
+                mock.patch.object(store, "page_text",
+                                  lambda conn, digest, page: ("L", "€" * 10000)), \
+                mock.patch.object(cli, "rendered", lambda conn, digest, page: None), \
+                redirect_stdout(output := io.StringIO()):
+            cli.ask("long pages", "document")
+
+        raw = output.getvalue()
+        answer = json.loads(raw)
+        documents = answer["documents"]
+        self.assertEqual(len(raw.splitlines()), 1)
+        self.assertLessEqual(len(raw.encode()), 12000)
+        self.assertEqual(answer["documents_omitted"], 20 - len(documents))
+        self.assertEqual([document["rank"] for document in documents],
+                         list(range(1, len(documents) + 1)))
+        self.assertEqual(documents[0]["path"], "/docs/document-00.pdf")
+        self.assertGreaterEqual(documents[0]["pages_omitted"], 1)
+        pages = [page for document in documents for page in document["pages"]]
+        self.assertGreater(max(len(page["text"].encode()) for page in pages), 256)
+        self.assertTrue(all(len(page["text"].encode()) <= cli.COMPACT_TEXT_BYTES
+                            for page in pages))
+        self.assertTrue(all(page["text_truncated"] for page in pages))
+        nearest.assert_called_once_with(mock.ANY, [1.0, 0.0], cli.PAGES_SEARCHED, "document")
+
+    def test_compact_text_drops_table_padding_without_touching_ordinary_text(self):
+        text = ("  well-known   2026-01-02 | stays  \n\n\n"
+                "+-----+-----+\n"
+                "|  Name  |     |  Alice  |\n"
+                "| | | |\n"
+                "| --- | --- |\n"
+                "| value with   spaces | next |")
+        self.assertEqual(cli.cleaned(text),
+                         "well-known 2026-01-02 | stays\n\n"
+                         "| Name | Alice |\n| value with spaces | next |")
+
+    def test_ask_bytes_cleans_padding_before_clipping(self):
+        answer = {"question": "Rechnung", "documents": [{
+            "rank": 1, "score": 1.0, "path": "/mail/one", "kind": "mail",
+            "pages": [{"page": 1, "score": 1.0,
+                       "text": "+-----+\n" * 400 + "| Label | | Value |"}],
+        }]}
+        compact = cli.compact(answer, 4000)
+        page = compact["documents"][0]["pages"][0]
+        self.assertEqual(page["text"], "| Label | Value |")
+        self.assertNotIn("text_truncated", page)
+
+    def test_ask_bytes_bounds_and_counts_summaries(self):
+        answer = {"question": "Rechnung", "documents": [{
+            "rank": 1, "score": 1.0, "path": "/docs/a.pdf", "kind": "document",
+            "summary": "€" * 2000, "pages": [],
+        }]}
+        compact = cli.compact(answer, 4000)
+        document = compact["documents"][0]
+        self.assertLessEqual(len(document["summary"].encode()), cli.COMPACT_SUMMARY_BYTES)
+        self.assertTrue(document["summary_truncated"])
+        self.assertLessEqual(len(cli.compact_json(compact)), 4000)
+
+    def test_ask_bytes_preserves_mail_metadata_and_images(self):
+        mail = {"subject": "Rechnung", "from": "a@example.com", "date": "2026-01-01"}
+        answer = {"question": "Rechnung", "documents": [{
+            "rank": 1, "score": 1.0, "path": "/mail/one", "kind": "mail", "mail": mail,
+            "attachments": [{"name": f"attachment-{n}"} for n in range(6)],
+            "arrived_with": [{"subject": f"carrier-{n}"} for n in range(6)],
+            "pages": [{"page": n, "score": 1.0, "image": f"/cache/{n}.png",
+                       "source": "mail", "text": "€" * 2000} for n in range(1, 6)],
+        }]}
+        compact = cli.compact(answer, 12000)
+        self.assertLessEqual(len(cli.compact_json(compact)), 12000)
+        document = compact["documents"][0]
+        self.assertEqual(document["mail"], mail)
+        self.assertEqual(document["pages"][0]["image"], "/cache/1.png")
+        self.assertEqual(len(document["attachments"]), 4)
+        self.assertEqual(document["attachments_omitted"], 2)
+        self.assertEqual(len(document["arrived_with"]), 4)
+        self.assertEqual(document["arrived_with_omitted"], 2)
+        self.assertEqual(document["pages_omitted"], 1)
+        self.assertTrue(all(page["text_truncated"] for page in document["pages"]))
+
+    def test_ask_bytes_reduces_an_oversized_top_document(self):
+        answer = {"question": "Rechnung", "documents": [{
+            "rank": 1, "score": 1.0, "path": "/mail/one", "kind": "mail",
+            "mail": {"subject": "S" * 10000},
+            "pages": [{"page": 1, "score": 1.0, "text": "T" * 10000}],
+        }]}
+        compact = cli.compact(answer, cli.MIN_ASK_BYTES)
+        self.assertLessEqual(len(cli.compact_json(compact)), cli.MIN_ASK_BYTES)
+        self.assertEqual(set(compact["documents"][0]),
+                         {"rank", "path", "kind", "details_omitted"})
+        self.assertTrue(compact["documents"][0]["details_omitted"])
+
+    def test_ask_bytes_bounds_metadata_paths_and_question(self):
+        answer = {"question": "Q" * 20000, "documents": [{
+            "rank": 1, "score": 1.0, "path": "P" * 20000, "kind": "mail",
+            "mail": {"subject": "S" * 20000, "mailboxes": ["M" * 20000]},
+            "attachments": [{"path": "A" * 20000}],
+            "arrived_with": [{"path": "W" * 20000}],
+            "pages": [{"page": 1, "score": 1.0, "image": "I" * 20000,
+                       "source": "text", "text": "T" * 20000}],
+        }]}
+        compact = cli.compact(answer, cli.MIN_ASK_BYTES)
+        self.assertLessEqual(len(cli.compact_json(compact)), cli.MIN_ASK_BYTES)
+        self.assertEqual(compact,
+                         {"error": "ask output did not fit; raise RAGU_ASK_BYTES"})
+
+    def test_ask_bytes_rejects_a_tiny_budget(self):
+        with mock.patch.dict(os.environ, {"RAGU_ASK_BYTES": "100"}), \
+                self.assertRaisesRegex(SystemExit, "RAGU_ASK_BYTES"):
+            cli.ask("question")
+
+
+class SummaryTest(Fixtures):
+    def test_summary_lane_covers_documents_attachments_and_only_long_mail(self):
+        self.use_maildir()
+        pdf(self.docs / "letter.pdf", "Letter")
+        source_pdf = Path(self.tmp.name) / "invoice.pdf"
+        pdf(source_pdf, "Rechnung")
+        self.message("short:2,", body="anbei", parts=[
+            ("Rechnung.pdf", source_pdf.read_bytes(), "application/pdf")])
+        self.message("long:2,", body="A long message. " * 150)
+        self.ingest()
+
+        with store.connect(cli.DATABASE) as conn:
+            short = conn.execute("SELECT hash FROM paths WHERE path LIKE '%/short:2,'").fetchone()[0]
+            long = conn.execute("SELECT hash FROM paths WHERE path LIKE '%/long:2,'").fetchone()[0]
+            attached = conn.execute("SELECT DISTINCT hash FROM parts").fetchone()[0]
+            self.assertIsNone(store.get_summary(conn, short))
+            self.assertEqual(store.get_summary(conn, long), "A document summary.")
+            self.assertEqual(store.get_summary(conn, attached), "A document summary.")
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM summaries").fetchone(), (3,))
+            self.assertEqual([row[0] for row in conn.execute(
+                "SELECT DISTINCT model FROM summaries")], [models.SUMMARIZER])
+        self.assertEqual(len(self.summarized), 3)
+
+    def test_summary_runs_after_embedding_and_ocr(self):
+        pdf(self.docs / "letter.pdf", "Letter")
+        events = []
+        with mock.patch.object(models, "embed_page",
+                               lambda png: events.append("embed") or [1.0, 0.0, 0.0, 0.0]), \
+                mock.patch.object(cli, "read_page",
+                                  lambda content, number: events.append("ocr") or ("L", "text")), \
+                mock.patch.object(models, "summarize",
+                                  lambda text: events.append("summary") or "Summary"):
+            self.ingest()
+        self.assertEqual(events, ["embed", "ocr", "summary"])
+
+    def test_summary_input_is_clean_ordered_bounded_and_not_stored_back(self):
+        pdf(self.docs / "letter.pdf", "one", "two")
+
+        def padded(content, number):
+            tail = "x" * 100 if number == 1 else "€" * 15000
+            return "L", (f"page {number}\n+-----+\n| Label | | Value {number} |\n" + tail)
+
+        with mock.patch.object(cli, "read_page", padded):
+            self.ingest()
+        text = self.summarized[0]
+        self.assertEqual(cli.SUMMARY_INPUT_BYTES, 24000)
+        self.assertLessEqual(len(text.encode()), cli.SUMMARY_INPUT_BYTES)
+        self.assertGreater(len(text.encode()), cli.SUMMARY_INPUT_BYTES - 100)
+        self.assertLess(text.index("page 1"), text.index("page 2"))
+        self.assertIn("| Label | Value 1 |", text)
+        self.assertNotIn("+-----+", text)
+        with store.connect(cli.DATABASE) as conn:
+            digest = conn.execute("SELECT hash FROM documents").fetchone()[0]
+            self.assertIn("| Label | | Value 1 |", store.page_text(conn, digest, 1)[1])
+        with mock.patch.object(models, "embed_question", lambda q: [1.0, 1.0, 0.0, 0.0]), \
+                mock.patch.object(cli, "RENDERS", Path(self.tmp.name) / "renders"), \
+                redirect_stdout(output := io.StringIO()):
+            cli.ask("letter")
+        page = json.loads(output.getvalue())["documents"][0]["pages"][0]
+        self.assertIn("| Label | | Value 1 |", page["text"])
+
+    def test_one_summary_failure_does_not_stop_the_lane_and_is_resumable(self):
+        pdf(self.docs / "a.pdf", "one")
+        pdf(self.docs / "b.pdf", "two")
+        calls = []
+
+        def fail_first(text):
+            calls.append(text)
+            if len(calls) == 1:
+                raise RuntimeError("refused")
+            return "Summary"
+
+        with mock.patch.object(models, "summarize", fail_first):
+            output = self.ingest()
+            self.assertIn("not done, retried next time:", output)
+            with store.connect(cli.DATABASE) as conn:
+                self.assertEqual(conn.execute("SELECT COUNT(*) FROM summaries").fetchone(), (1,))
+            self.ingest()
+        self.assertEqual(len(calls), 3)
+        with store.connect(cli.DATABASE) as conn:
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM summaries").fetchone(), (2,))
+
+    def test_plain_summary_request_does_not_store_a_tool_call_reply(self):
+        pdf(self.docs / "letter.pdf", "Letter")
+        response = {"choices": [{"finish_reason": "stop", "message": {
+            "content": "Do not store",
+            "tool_calls": [{"id": "call", "type": "function",
+                            "function": {"name": "lookup", "arguments": "{}"}}]}}]}
+        with mock.patch.object(models, "request", return_value=response) as request:
+            self.ingest()
+        self.assertNotIn("tools", request.call_args.args[1])
+        with store.connect(cli.DATABASE) as conn:
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM summaries").fetchone(), (0,))
+
+    def test_an_empty_cleaned_summary_is_not_stored(self):
+        pdf(self.docs / "letter.pdf", "Letter")
+        response = {"choices": [{"finish_reason": "stop",
+                                 "message": {"content": "www.example.com"}}]}
+        with mock.patch.object(models, "request", return_value=response):
+            self.ingest()
+        with store.connect(cli.DATABASE) as conn:
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM summaries").fetchone(), (0,))
+
+    def test_ask_and_read_show_the_stored_summary(self):
+        pdf(self.docs / "letter.pdf", "Letter")
+        self.ingest()
+        with redirect_stdout(output := io.StringIO()):
+            cli.read("letter")
+        self.assertEqual(json.loads(output.getvalue())["summary"], "A document summary.")
+        with mock.patch.object(models, "embed_question", lambda q: [1.0, 1.0, 0.0, 0.0]), \
+                mock.patch.object(cli, "RENDERS", Path(self.tmp.name) / "renders"), \
+                redirect_stdout(output := io.StringIO()):
+            cli.ask("letter")
+        self.assertEqual(json.loads(output.getvalue())["documents"][0]["summary"],
+                         "A document summary.")
+
+    def test_summarize_command_prints_without_storing(self):
+        pdf(self.docs / "letter.pdf", "Letter")
+        self.ingest()
+        with store.connect(cli.DATABASE) as conn:
+            conn.execute("DELETE FROM summaries")
+            conn.commit()
+        with mock.patch.object(models, "summarize", return_value="Tuned summary") as summarize, \
+                redirect_stdout(output := io.StringIO()):
+            cli.main(["summarize", "letter"])
+        self.assertEqual(output.getvalue(), "Tuned summary\n")
+        self.assertEqual(summarize.call_args.args[0], "text of letter.pdf page 1")
+        with store.connect(cli.DATABASE) as conn:
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM summaries").fetchone(), (0,))
+
 
 class ExportTest(Fixtures):
     def export(self):
@@ -1096,7 +1430,8 @@ class ExportTest(Fixtures):
         self.ingest()
         target = self.export()
         with store.connect(cli.DATABASE) as source, store.connect(target) as slim:
-            for table in ("documents", "paths", "mails", "parts", "pages", "texts"):
+            for table in ("documents", "paths", "mails", "parts", "pages", "texts",
+                          "summaries"):
                 self.assertEqual(
                     source.execute(f"SELECT COUNT(*) FROM {table}").fetchone(),
                     slim.execute(f"SELECT COUNT(*) FROM {table}").fetchone(), table)

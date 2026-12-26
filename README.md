@@ -7,11 +7,12 @@ mail as text, one question over both.
 
 | Command | Arguments | Output |
 |---|---|---|
-| `ragu ingest` | — | Line the index up with `roots` and `mails`: locations, page counts, one vector and one text per page, what is gone. Locked, so one at a time. |
+| `ragu ingest` | — | Line the index up with `roots` and `mails`: locations, page counts, one vector and one text per page, summaries, what is gone. Locked, so one at a time. |
 | `ragu ask` | a question | JSON: 80 nearest pages, up to 20 documents, each with its matching pages |
 | `ragu ask documents` | a question | the same, over filed documents only |
 | `ragu ask mail` | a question | the same, over mail and the attachments it carried |
-| `ragu read` | a path, or a fragment naming one | JSON: every page's text in order, the paths it lives at, size, mtime, page count |
+| `ragu read` | a path, or a fragment naming one | JSON: summary, every page's text in order, the paths it lives at, size, mtime, page count |
+| `ragu summarize` | a path, or a fragment naming one | print a fresh summary without storing it, for prompt tuning |
 | `ragu find` | FTS5 expression, optional limit (default 20) | numbered page hits, literal matches only |
 | `ragu export` | a destination file | a slim copy of the index, vectors quantized to int8 |
 | `agent` | — | pi with the local Inkling model preselected |
@@ -19,13 +20,23 @@ mail as text, one question over both.
 
 `nix develop` puts these on the PATH.
 
+`RAGU_ASK_BYTES=40000` (at least 1024) makes `ask` emit one-line JSON no
+larger than that many UTF-8 bytes, newline included. Documents are added in
+rank order with up to four pages and 2000 bytes of text per page. Mail metadata
+and image paths stay intact; attachment and provenance lists keep four entries.
+Summaries count toward the budget and are clipped to 1000 bytes. Omission and
+truncation fields mark reductions; use `ragu read PATH` for full documents. An
+oversized top document is reduced to its rank, path and kind; absurdly large
+fields produce a fixed error object instead. Without the
+variable, `ask` is unchanged.
+
 ## Data, next to the flake
 
 | File | Holds |
 |---|---|
 | `roots` | document folders, one per line; an empty `.indexignore` keeps a folder and everything below out |
 | `mails` | Maildirs, one per line |
-| `ragu.db` | everything else: paths, mail, texts, one vector per page |
+| `ragu.db` | everything else: paths, mail, texts, summaries, one vector per page |
 | `omlx-key` | an oMLX sub-key, used when `OMLX_API_KEY` is unset |
 | `.cache/ragu/` | page images handed out by `ask` |
 
@@ -34,7 +45,9 @@ mail as text, one question over both.
 | Variable | Default |
 |---|---|
 | `RAGU_HOME` | `.` |
+| `RAGU_ASK_BYTES` | unset: full, indented output; at least 1024 selects bounded, compact output |
 | `RAGU_EMBEDDER` | `Qwen3-VL-Embedding-8B-8bit-mlx` |
+| `RAGU_SUMMARIZER` | `Qwen4-35B-A3B-oQ8e-mtp` |
 | `OPENAI_BASE_URL` | `http://127.0.0.1:60000/v1`; `unix:///path` for a Unix socket |
 | `OMLX_API_KEY` | `omlx-key`, then `OPENAI_API_KEY` |
 | `CHANDRA_MODEL` | `chandra-ocr-2-oQ8` |
@@ -42,15 +55,17 @@ mail as text, one question over both.
 
 ## Models
 
-Both served by oMLX at `OPENAI_BASE_URL`, one OpenAI-compatible endpoint.
+All served by oMLX at `OPENAI_BASE_URL`, one OpenAI-compatible endpoint.
 
 | Model | Role |
 |---|---|
 | `Qwen3-VL-Embedding-8B-8bit-mlx` | embeds page images and questions, so they compare |
 | `chandra-ocr-2-oQ8` | transcribes scan and photo pixels to Markdown; figures are dropped, not described |
+| `Qwen4-35B-A3B-oQ8e-mtp` | summarizes documents for the index, without thinking |
 
 An index holds one embedding model; changing `RAGU_EMBEDDER` means deleting
-`ragu.db`.
+`ragu.db`. After upgrading, run `ragu ingest` once before opening the index
+read-only: the new `summaries` table is created on open.
 
 ## Dependencies
 
@@ -72,6 +87,8 @@ All from nixpkgs, through the flake. Nothing else.
 - Spam is never indexed. Mail deleted in the mailbox is kept a month, then
   forgotten with the attachments only it carried. Mail removed from the server
   is forgotten at once.
+- Inline-hidden HTML and invisible characters are removed from newly ingested
+  mail only; existing mail is not re-ingested for this cleanup.
 - An attachment stays inside its message and is decoded when read;
   `MESSAGE#PART/NAME` is not a file to open.
 - A filed attachment outlives its mail; the subject, sender and date remain as

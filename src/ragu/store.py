@@ -60,6 +60,9 @@ CREATE TABLE IF NOT EXISTS texts(
     hash TEXT NOT NULL REFERENCES documents(hash) ON DELETE CASCADE,
     page INTEGER NOT NULL, route TEXT NOT NULL, text TEXT NOT NULL,
     plain TEXT NOT NULL, PRIMARY KEY(hash, page)) STRICT;
+CREATE TABLE IF NOT EXISTS summaries(
+    hash TEXT PRIMARY KEY REFERENCES documents(hash) ON DELETE CASCADE,
+    model TEXT NOT NULL, summary TEXT NOT NULL) STRICT;
 CREATE VIRTUAL TABLE IF NOT EXISTS texts_fts USING fts5(
     plain, content='texts', content_rowid='rowid', tokenize='unicode61');
 CREATE TRIGGER IF NOT EXISTS texts_fts_insert AFTER INSERT ON texts BEGIN
@@ -212,6 +215,35 @@ def pending(conn, work):
         ORDER BY MIN(l.path)""").fetchall()
 
 
+def pending_summaries(conn, model):
+    """Live documents with complete text and no summary from this model."""
+    return conn.execute(f"""
+        SELECT d.hash, MIN(l.path), d.kind
+        FROM documents d JOIN located l ON l.hash = d.hash
+        WHERE l.gone IS NULL
+          AND NOT EXISTS (SELECT 1 FROM mails m
+                          WHERE m.hash = d.hash AND m.removed IS NOT NULL)
+          AND (d.kind = 'mail' OR {FILED}
+               OR EXISTS (SELECT 1 FROM parts c WHERE c.hash = d.hash))
+          AND d.pages = (SELECT COUNT(*) FROM texts t WHERE t.hash = d.hash)
+          AND EXISTS (SELECT 1 FROM texts t WHERE t.hash = d.hash AND t.text != '')
+          AND NOT EXISTS (SELECT 1 FROM summaries s
+                          WHERE s.hash = d.hash AND s.model = ?)
+        GROUP BY d.hash
+        ORDER BY MIN(l.path)""", (model,)).fetchall()
+
+
+def get_summary(conn, digest):
+    row = conn.execute("SELECT summary FROM summaries WHERE hash=?", (digest,)).fetchone()
+    return row[0] if row else None
+
+
+def add_summary(conn, digest, model, summary):
+    conn.execute("INSERT INTO summaries(hash, model, summary) VALUES (?,?,?) "
+                 "ON CONFLICT(hash) DO UPDATE SET model=excluded.model, "
+                 "summary=excluded.summary", (digest, model, summary))
+
+
 def embedded_pages(conn, digest):
     return {page for (page,) in conn.execute("SELECT page FROM pages WHERE hash=?", (digest,))}
 
@@ -224,6 +256,7 @@ def add_text(conn, digest, page, route, text):
     """Write a page's text, replacing what was there; the caller commits."""
     from .plain import plain
     body = text if route in ("M", "D") else plain(text)
+    conn.execute("DELETE FROM summaries WHERE hash=?", (digest,))
     conn.execute("INSERT INTO texts(hash, page, route, text, plain) VALUES (?,?,?,?,?) "
                  "ON CONFLICT(hash, page) DO UPDATE SET route=excluded.route, "
                  "text=excluded.text, plain=excluded.plain",
@@ -256,6 +289,7 @@ def clear_pages(conn, digest):
     """Forget a document's texts and vectors, keeping identity and provenance."""
     conn.execute("DELETE FROM pages WHERE hash=?", (digest,))
     conn.execute("DELETE FROM texts WHERE hash=?", (digest,))
+    conn.execute("DELETE FROM summaries WHERE hash=?", (digest,))
 
 
 def text_pages(conn, digest):

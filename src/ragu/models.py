@@ -1,7 +1,9 @@
 """The oMLX embedding model, shared by pages and questions so they compare."""
 import base64
+import http.client
 import json
 import os
+import socket
 import urllib.error
 import urllib.request
 from pathlib import Path
@@ -18,13 +20,45 @@ def api_key():
     return key or ""
 
 
+class UnixConnection(http.client.HTTPConnection):
+    def __init__(self, socket_path, **kwargs):
+        super().__init__("localhost", **kwargs)
+        self.socket_path = socket_path
+
+    def connect(self):
+        self.sock = socket.socket(socket.AF_UNIX)
+        self.sock.settimeout(self.timeout)
+        self.sock.connect(self.socket_path)
+
+
+class UnixHandler(urllib.request.HTTPHandler):
+    def __init__(self, socket_path):
+        super().__init__()
+        self.socket_path = socket_path
+
+    def http_open(self, req):
+        return self.do_open(
+            lambda _host, **kwargs: UnixConnection(self.socket_path, **kwargs), req)
+
+
+def endpoint():
+    """The opener and URL prefix for BASE_URL: http(s)://…/v1, or unix:///socket
+    for a server, or a relay in front of one, listening on a Unix socket."""
+    if not BASE_URL.startswith("unix://"):
+        return urllib.request.build_opener(), BASE_URL
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}),
+                                         UnixHandler(BASE_URL.removeprefix("unix://")))
+    return opener, "http://localhost/v1"
+
+
 def request(path, payload=None):
     key = api_key()
+    opener, base = endpoint()
     req = urllib.request.Request(
-        BASE_URL + path, data=payload and json.dumps(payload).encode(),
+        base + path, data=payload and json.dumps(payload).encode(),
         headers={"Content-Type": "application/json", "Authorization": f"Bearer {key}"})
     try:
-        with urllib.request.urlopen(req, timeout=900) as response:
+        with opener.open(req, timeout=900) as response:
             return json.load(response)
     except urllib.error.HTTPError as exc:
         if exc.code == 401:

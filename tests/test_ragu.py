@@ -2,13 +2,16 @@ import base64
 import io
 import json
 import os
+import socketserver
 import sqlite3
 import struct
 import subprocess
 import tempfile
+import threading
 import time
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
+from http.server import BaseHTTPRequestHandler
 from pathlib import Path
 from unittest import mock
 
@@ -727,6 +730,56 @@ class MailTest(Fixtures):
             fcntl.flock(lock, fcntl.LOCK_EX)
             with self.assertRaises(SystemExit):
                 cli.ingest()
+
+
+class Echo(BaseHTTPRequestHandler):
+    def do_POST(self):
+        body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        reply = json.dumps({"path": self.path, "body": body,
+                            "key": self.headers["Authorization"]}).encode()
+        self.send_response(200)
+        self.send_header("Content-Length", str(len(reply)))
+        self.end_headers()
+        self.wfile.write(reply)
+
+    def log_message(self, *args):
+        pass
+
+
+class EndpointTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.socket = os.path.join(self.tmp.name, "s")
+
+    def serve(self, server):
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+
+    def post(self, base, **env):
+        with mock.patch.object(models, "BASE_URL", base), \
+                mock.patch.dict(os.environ, {"OMLX_API_KEY": "k", **env}):
+            return models.request("/embeddings", {"model": "m"})
+
+    def expected(self):
+        return {"path": "/v1/embeddings", "body": {"model": "m"}, "key": "Bearer k"}
+
+    def test_unix_socket(self):
+        self.serve(socketserver.UnixStreamServer(self.socket, Echo))
+        proxy = "http://127.0.0.1:9"
+        self.assertEqual(self.post(f"unix://{self.socket}", http_proxy=proxy),
+                         self.expected())
+
+    def test_http_url(self):
+        server = socketserver.TCPServer(("127.0.0.1", 0), Echo)
+        self.serve(server)
+        base = f"http://127.0.0.1:{server.server_address[1]}/v1"
+        self.assertEqual(self.post(base, no_proxy="127.0.0.1"), self.expected())
+
+    def test_missing_socket_is_reported(self):
+        with self.assertRaisesRegex(SystemExit, "not reachable at unix://"):
+            self.post(f"unix://{self.socket}")
 
 
 class IngestTest(Fixtures):

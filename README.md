@@ -35,7 +35,7 @@ mail as text, one question over both.
 |---|---|
 | `RAGU_HOME` | `.` |
 | `RAGU_EMBEDDER` | `Qwen3-VL-Embedding-8B-8bit-mlx` |
-| `OPENAI_BASE_URL` | `http://127.0.0.1:60000/v1` |
+| `OPENAI_BASE_URL` | `http://127.0.0.1:60000/v1`; `unix:///path` for a Unix socket |
 | `OMLX_API_KEY` | `omlx-key`, then `OPENAI_API_KEY` |
 | `CHANDRA_MODEL` | `chandra-ocr-2-oQ8` |
 | `XDG_CACHE_HOME` | `$RAGU_HOME/.cache` |

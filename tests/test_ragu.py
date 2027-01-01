@@ -17,7 +17,7 @@ import pymupdf
 import fcntl
 
 import ragu.__main__ as cli
-from ragu import mail, models, source, store
+from ragu import mail, models, source, store, summary
 from ragu.read import read_page
 
 
@@ -39,7 +39,7 @@ class Fixtures(unittest.TestCase):
         self.intake.mkdir()
         roots = base / "roots"
         roots.write_text(f"{self.docs}\n{self.intake}\n")
-        self.embedded, self.read = [], []
+        self.embedded, self.read, self.summarized = [], [], []
         self.mails = base / "mails"
         self.maildir = base / "Mail" / "fastmail"
         self.maildir.mkdir(parents=True)
@@ -51,6 +51,7 @@ class Fixtures(unittest.TestCase):
             mock.patch.object(models, "require", lambda model: None),
             mock.patch.object(models, "embed_page", self.fake_embed),
             mock.patch.object(cli, "read_page", self.fake_read),
+            mock.patch.object(summary, "summarize", self.fake_summarize),
         ]
         for patch in patches:
             patch.start()
@@ -96,9 +97,14 @@ class Fixtures(unittest.TestCase):
         self.embedded.append(png)
         return [1.0, float(len(self.embedded)), 0.0, 0.0]
 
+    def fake_summarize(self, pages):
+        self.summarized.append(pages)
+        return "A concise summary."
+
     def ingest(self):
         self.embedded.clear()
         self.read.clear()
+        self.summarized.clear()
         output = io.StringIO()
         with redirect_stdout(output), redirect_stderr(io.StringIO()):
             cli.ingest()
@@ -902,6 +908,84 @@ class IngestTest(Fixtures):
         self.ingest()
         self.assertEqual((self.embedded, self.read), ([], [("a.pdf", 2)]))
 
+    def test_summary_lane_finishes_page_bars_before_starting(self):
+        pdf(self.docs / "letter.pdf", "one")
+        events = []
+
+        class ObservedProgress(cli.Progress):
+            @classmethod
+            def finish(cls):
+                events.append("finish")
+                super().finish()
+
+        with mock.patch.object(cli, "Progress", ObservedProgress), \
+                mock.patch.object(cli, "phase",
+                                  side_effect=lambda text: events.append(("phase", text))):
+            self.ingest()
+        summary_phase = events.index(("phase", "summary  1 documents"))
+        self.assertIn("finish", events[:summary_phase])
+
+    def test_ingest_summarizes_the_complete_document_and_exposes_it(self):
+        pdf(self.docs / "letter.pdf", "one", "two")
+        self.ingest()
+        self.assertEqual(self.summarized, [[
+            (1, "text of letter.pdf page 1"),
+            (2, "text of letter.pdf page 2"),
+        ]])
+        with store.connect(cli.DATABASE) as conn:
+            self.assertEqual(conn.execute("SELECT summary FROM documents").fetchone(),
+                             ("A concise summary.",))
+        with redirect_stdout(output := io.StringIO()):
+            cli.read("letter.pdf")
+        self.assertEqual(json.loads(output.getvalue())["summary"], "A concise summary.")
+        with mock.patch.object(models, "embed_question", lambda q: [1.0, 1.0, 0.0, 0.0]), \
+                mock.patch.object(cli, "RENDERS", Path(self.tmp.name) / "renders"), \
+                redirect_stdout(output := io.StringIO()):
+            cli.ask("letter")
+        found = json.loads(output.getvalue())["documents"][0]
+        self.assertEqual(found["summary"], "A concise summary.")
+
+    def test_an_existing_database_gains_summaries_without_rereading_pages(self):
+        pdf(self.docs / "letter.pdf", "one")
+        self.ingest()
+        with store.connect(cli.DATABASE) as conn:
+            conn.executescript("""
+                DROP TRIGGER texts_summary_insert;
+                DROP TRIGGER texts_summary_update;
+                DROP TRIGGER texts_summary_delete;
+                ALTER TABLE documents DROP COLUMN summary;
+            """)
+        self.ingest()
+        self.assertEqual((self.embedded, self.read), ([], []))
+        self.assertEqual(len(self.summarized), 1)
+        with store.connect(cli.DATABASE) as conn:
+            self.assertEqual(store.document_summary(conn, store.content_hash(
+                self.docs / "letter.pdf")), "A concise summary.")
+
+    def test_a_failed_summary_is_retried_without_rereading_the_document(self):
+        pdf(self.docs / "letter.pdf", "one")
+        with mock.patch.object(summary, "summarize",
+                               side_effect=[RuntimeError("refused"), "Recovered summary."]) as run:
+            output = self.ingest()
+            self.assertIn("summary of", output)
+            with store.connect(cli.DATABASE) as conn:
+                self.assertIsNone(conn.execute("SELECT summary FROM documents").fetchone()[0])
+            self.ingest()
+        self.assertEqual(run.call_count, 2)
+        self.assertEqual((self.embedded, self.read), ([], []))
+        with store.connect(cli.DATABASE) as conn:
+            self.assertEqual(conn.execute("SELECT summary FROM documents").fetchone(),
+                             ("Recovered summary.",))
+
+    def test_changing_page_text_invalidates_its_summary(self):
+        pdf(self.docs / "letter.pdf", "one")
+        self.ingest()
+        with store.connect(cli.DATABASE) as conn:
+            conn.execute("UPDATE texts SET text='corrected text'")
+            self.assertIsNone(conn.execute("SELECT summary FROM documents").fetchone()[0])
+        self.ingest()
+        self.assertEqual(self.summarized, [[(1, "corrected text")]])
+
     def test_edited_file_is_indexed_again(self):
         pdf(self.docs / "a.pdf", "draft")
         self.ingest()
@@ -1068,6 +1152,75 @@ class ExportTest(Fixtures):
             for rowid, blob in int8.items():
                 self.assertEqual(blob, store.quantized(full[rowid]))
 
+    def test_android_export_reads_without_sqlite_vec(self):
+        pdf(self.docs / "letter.pdf", "Mietvertrag Musterstraße")
+        self.ingest()
+        target = Path(self.tmp.name) / "android.db"
+        cli.main(["export", "--android", str(target)])
+
+        with store.connect(cli.DATABASE) as source:
+            expected = {rowid: store.quantized(vector)
+                        for rowid, vector in self.vectors(source).items()}
+        with sqlite3.connect(target) as mobile:
+            self.assertEqual(mobile.execute(
+                "SELECT type FROM sqlite_master WHERE name='page_vectors'").fetchone(),
+                ("table",))
+            self.assertEqual(dict(mobile.execute(
+                "SELECT rowid, embedding FROM page_vectors")), expected)
+            self.assertEqual(mobile.execute(
+                "SELECT value FROM meta WHERE key='layout'").fetchone(), ("android-1",))
+            self.assertEqual(mobile.execute(
+                "SELECT plain FROM texts WHERE hash=(SELECT hash FROM pages)").fetchone(),
+                ("text of letter.pdf page 1",))
+
+    def test_android_export_maps_indexed_paths_below_their_roots(self):
+        self.use_maildir()
+        self.message("one:2,", body="Mietvertrag", subject="Mietvertrag")
+        pdf(self.docs / "letter.pdf", "Mietvertrag")
+        pdf(self.docs / "nested" / "invoice.pdf", "Rechnung")
+        pdf(self.intake / "scan.pdf", "Scan")
+        self.ingest()
+        target = Path(self.tmp.name) / "android.db"
+        cli.main(["export", "--android", str(target)])
+
+        roots = [str(self.docs.resolve()), str(self.intake.resolve())]
+        with sqlite3.connect(target) as mobile:
+            stored_roots = json.loads(mobile.execute(
+                "SELECT value FROM meta WHERE key='document_roots'").fetchone()[0])
+            self.assertEqual(stored_roots, roots)
+            paths = dict(mobile.execute(
+                "SELECT path, relative FROM document_paths ORDER BY path").fetchall())
+        self.assertEqual(paths, {
+            str(self.docs.resolve() / "letter.pdf"): "letter.pdf",
+            str(self.docs.resolve() / "nested" / "invoice.pdf"): "nested/invoice.pdf",
+            str(self.intake.resolve() / "scan.pdf"): "scan.pdf",
+        })
+        self.assertNotIn(str(self.maildir), "\n".join(paths))
+
+    def test_plain_export_has_no_android_path_mapping(self):
+        pdf(self.docs / "letter.pdf", "Mietvertrag")
+        self.ingest()
+        target = self.export()
+        with sqlite3.connect(target) as mobile:
+            self.assertIsNone(mobile.execute(
+                "SELECT 1 FROM sqlite_master WHERE name='document_paths'").fetchone())
+            self.assertIsNone(mobile.execute(
+                "SELECT 1 FROM meta WHERE key='document_roots'").fetchone())
+
+    def test_android_mapping_uses_the_explicit_roots_given(self):
+        pdf(self.docs / "letter.pdf", "Mietvertrag")
+        pdf(self.intake / "scan.pdf", "Scan")
+        self.ingest()
+        target = Path(self.tmp.name) / "android.db"
+        store.export(cli.DATABASE, target, android=True, roots=[str(self.docs)])
+        with sqlite3.connect(target) as mobile:
+            self.assertEqual(
+                mobile.execute("SELECT path, relative FROM document_paths").fetchall(),
+                [(str((self.docs / "letter.pdf").resolve()), "letter.pdf")])
+            stored = json.loads(mobile.execute(
+                "SELECT value FROM meta WHERE key='document_roots'").fetchone()[0])
+        self.assertEqual(stored, [str(self.docs.resolve())])
+
     def test_ask_against_the_export_returns_the_same_best_document(self):
         pdf(self.docs / "letter.pdf", "Mietvertrag Musterstraße")
         pdf(self.docs / "receipt.pdf", "Quittung")
@@ -1095,6 +1248,59 @@ class ExportTest(Fixtures):
                 "SELECT hash FROM documents WHERE kind='file'").fetchone()[0]
             with mock.patch.object(cli, "RENDERS", Path(self.tmp.name) / "renders"):
                 self.assertIsNone(cli.rendered(conn, digest, 1))
+
+
+class SummaryTest(unittest.TestCase):
+    @staticmethod
+    def response(text):
+        return {"choices": [{"message": {"content": text}}]}
+
+    def test_summary_uses_the_document_text_and_a_bounded_prompt(self):
+        with mock.patch.object(summary.models, "request",
+                               return_value=self.response("Purpose first.\n\nKey details second.")) as run:
+            found = summary.summarize([(1, "A contract with a deadline.")])
+        self.assertEqual(found, "Purpose first.\n\nKey details second.")
+        path, payload = run.call_args.args
+        self.assertEqual(path, "/chat/completions")
+        self.assertEqual(payload["model"], "Qwen4-35B-A3B-oQ8e-mtp")
+        self.assertEqual(payload["model"], summary.MODEL)
+        self.assertEqual(payload["temperature"], 0.0)
+        content = payload["messages"][0]["content"]
+        self.assertIsInstance(content, str)
+        self.assertIn("one to three short paragraphs", content)
+        self.assertIn("at most 250 words", content)
+        self.assertIn("A contract with a deadline.", content)
+
+    def test_an_overlong_summary_is_sent_back_for_revision(self):
+        overlong = "word " * 251
+        with mock.patch.object(summary.models, "request",
+                               side_effect=[self.response(overlong),
+                                            self.response("Concise answer.")]) as run:
+            self.assertEqual(summary.summarize([(1, "Document")]), "Concise answer.")
+        self.assertEqual(run.call_count, 2)
+        messages = run.call_args.args[1]["messages"]
+        self.assertEqual(messages[-2], {"role": "assistant", "content": overlong.strip()})
+        self.assertIn("at most 250 words", messages[-1]["content"])
+
+    def test_long_documents_are_reduced_before_the_final_summary(self):
+        text = "a" * 60 + " " + "b" * 60
+        with mock.patch.object(summary, "CHUNK_CHARS", 100), \
+                mock.patch.object(summary.models, "request",
+                                  side_effect=lambda *args: self.response("Concise section.")) as run:
+            self.assertEqual(summary.summarize([(1, text)]), "Concise section.")
+        self.assertEqual(run.call_count, 3)
+        final = run.call_args.args[1]["messages"][0]["content"]
+        self.assertIn("Part 1:", final)
+        self.assertIn("Part 2:", final)
+        self.assertIn("Summarize the document", final)
+
+    def test_summary_limits_reject_empty_long_and_fragmented_replies(self):
+        self.assertFalse(summary.adequate_summary(""))
+        self.assertFalse(summary.adequate_summary("one two three " * 100))
+        self.assertFalse(summary.adequate_summary("one\n\ntwo\n\nthree\n\nfour"))
+        self.assertFalse(summary.adequate_summary("<p>Raw HTML is not a summary.</p>"))
+        self.assertFalse(summary.adequate_summary("DOCUMENT TEXT: Page 1: echoed input"))
+        self.assertTrue(summary.adequate_summary("one\n\ntwo\n\nthree"))
 
 
 class ReadTest(unittest.TestCase):

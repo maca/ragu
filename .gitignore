@@ -7,6 +7,7 @@ ragu.lock
 __pycache__/
 Documents/
 .cache/
+.android/
 result
 roots
 mails

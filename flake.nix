@@ -61,6 +61,19 @@
               exec node ${./src/pi-signal/link.ts} "$@"
             '';
           };
+          androidShell = import ./android.nix { inherit nixpkgs system; };
+          pocketpalApk = import ./nix/pocketpal-apk.nix { inherit nixpkgs system; };
+          androidChecks = import ./android/checks.nix { inherit nixpkgs system pocketpalApk; };
+          androidFixture = pkgs.writeShellApplication {
+            name = "ragu-android-fixture";
+            runtimeInputs = [ python ];
+            text = ''
+              export PYTHONPATH="${./src}"
+              export SQLITE_VEC_LIB="${sqliteVec}"
+              export RAGU_FIXTURE_OUT="$PWD/android/fixtures/ragu-fixture.db"
+              exec python ${./android/fixtures/build_fixture.py}
+            '';
+          };
           signal-check = pkgs.runCommand "pi-signal-check" {
             nativeBuildInputs = [ pkgs.nodejs pkgs.typescript ];
           } ''
@@ -108,24 +121,29 @@
             touch $out
           '';
         in
-        f { inherit pkgs ragu agent unit-tests pi-signal pi-signal-link signal-check; });
+        f { inherit pkgs ragu agent unit-tests pi-signal pi-signal-link signal-check androidShell androidFixture pocketpalApk androidChecks; });
     in
     {
-      packages = forAllSystems ({ ragu, agent, unit-tests, pi-signal, pi-signal-link, signal-check, ... }: {
+      packages = forAllSystems ({ ragu, agent, unit-tests, pi-signal, pi-signal-link, signal-check, pocketpalApk, androidChecks, ... }: {
         default = ragu;
         inherit ragu agent unit-tests pi-signal pi-signal-link signal-check;
-      });
+        pocketpal-apk = pocketpalApk;
+      } // androidChecks.packages);
 
-      apps = forAllSystems ({ ragu, agent, unit-tests, pi-signal, pi-signal-link, signal-check, ... }: {
+      apps = forAllSystems ({ ragu, agent, unit-tests, pi-signal, pi-signal-link, signal-check, androidFixture, androidChecks, ... }: {
         default = { type = "app"; program = "${ragu}/bin/ragu"; };
+        android-fixture = { type = "app"; program = "${androidFixture}/bin/ragu-android-fixture"; };
         agent = { type = "app"; program = "${agent}/bin/agent"; };
         unit-tests = { type = "app"; program = "${unit-tests}/bin/unit-tests"; };
         pi-signal = { type = "app"; program = "${pi-signal}/bin/pi-signal"; };
         pi-signal-link = { type = "app"; program = "${pi-signal-link}/bin/pi-signal-link"; };
         signal-check = { type = "app"; program = "${signal-check}"; };
-      });
+      } // androidChecks.apps);
 
-      devShells = forAllSystems ({ pkgs, ragu, agent, unit-tests, pi-signal, pi-signal-link, ... }: {
+      checks = forAllSystems ({ androidChecks, ... }: androidChecks.checks);
+
+      devShells = forAllSystems ({ pkgs, ragu, agent, unit-tests, pi-signal, pi-signal-link, androidShell, ... }: {
+        android = androidShell;
         default = pkgs.mkShell {
           packages = [ ragu agent unit-tests pi-signal pi-signal-link pkgs.nodejs pkgs.signal-cli pkgs.qrencode pkgs.zsh pkgs.sqlite ];
           shellHook = ''

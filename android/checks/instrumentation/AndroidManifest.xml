@@ -1,0 +1,11 @@
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    package="com.pocketpalai.ragu.check">
+    <uses-sdk android:minSdkVersion="24" android:targetSdkVersion="36" />
+    <application
+        android:debuggable="true"
+        android:label="Ragu device check" />
+    <instrumentation
+        android:name="com.pocketpalai.ragu.check.RaguDeviceInstrumentation"
+        android:label="Ragu device check"
+        android:targetPackage="com.pocketpalai" />
+</manifest>

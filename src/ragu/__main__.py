@@ -1,17 +1,22 @@
 """Find personal documents by what their pages show.
 
     ragu ingest              bring the index in line with the document folders:
-                             file locations, one vector and one text per page
+                             file locations, one vector and one text per page,
+                             and a concise summary per document
     ragu ask "QUESTION"      the documents most related to the question, with their
-                             matching pages as images and text, as JSON
+                             summary and matching pages as images and text, as JSON
     ragu ask mail "Q"        the same, only mail and the attachments it carried
     ragu ask documents "Q"   the same, only documents filed under the roots
-    ragu read PATH           one document's whole text as JSON, with its metadata
+    ragu read PATH           one document's summary and whole text as JSON, with metadata
     ragu find "TEXT"         pages whose text matches exactly (FTS5 syntax:
                              "quoted phrases", AND OR NOT, wor*; words with
                              punctuation are searched exactly as printed)
     ragu export PATH         a slim copy of the index for a server without the
                              documents: vectors quantized to int8
+    ragu export --android PATH
+                             the same, with vectors in a plain SQLite table,
+                             plus document_roots metadata and a document_paths
+                             table mapping indexed paths to paths below each root
 
 Questions may be in any language and as vague as you like. The folders to index
 are listed one per line in roots, the Maildirs in mails, next to ragu.db in
@@ -27,6 +32,7 @@ from pathlib import Path
 
 
 from . import mail, models, source, store
+from . import summary as summarizer
 from . import read as reading
 from .progress import Progress, phase
 from .read import read_page
@@ -122,7 +128,7 @@ def run_ingest():
               mail.order(conn, [row for row in waiting if row[2] != "file"])),
              ("ocr", run_read, [row for row in reading if row[2] == "file"]))
             if rows]
-    if not work:
+    if not work and not store.pending_summaries(conn):
         print("every page is embedded and read")
         return
     if any(title.startswith("embed") for title, _run, _rows in work):
@@ -139,6 +145,14 @@ def run_ingest():
         for title, run, rows in work:
             Progress.current = title
             guard(run, rows, bars[title], failures, crashed)
+        summaries = store.pending_summaries(conn)
+        if summaries:
+            Progress.finish()
+            models.require(summarizer.MODEL)
+            phase(f"summary  {len(summaries):,} documents")
+            Progress.current = "summary"
+            guard(run_summaries, summaries, Progress("summary", len(summaries)),
+                  failures, crashed)
     finally:
         Progress.finish()
     for failure in failures[:FAILURES_SHOWN]:
@@ -257,6 +271,18 @@ def run_read(work, bar, failures):
             bar.step(Path(path).name)
 
 
+def run_summaries(work, bar, failures):
+    conn = store.connect(DATABASE)
+    for digest, path in work:
+        try:
+            summary = summarizer.summarize(store.document_text(conn, digest))
+            store.add_summary(conn, digest, summary)
+            conn.commit()
+        except Exception as exc:  # a refused summary leaves the document pending
+            failures.append(f"summary of {path}: {exc}")
+        bar.step(Path(path).name)
+
+
 def documents(hits):
     """Pages grouped by document, documents in the order of their best page; a
     document's pages are those among the closest PAGES_SEARCHED, and at least its
@@ -315,6 +341,9 @@ def ask(question, scope=None):
     answers = []
     for rank, ((path, digest, gone, kind), pages) in enumerate(documents(hits), 1):
         answer = {"rank": rank, "score": round(pages[0][1], 3), "path": path, "kind": kind}
+        summary = store.document_summary(conn, digest)
+        if summary:
+            answer["summary"] = summary
         if kind == "mail":
             row = conn.execute("SELECT subject, sender, sent, thread, mailboxes FROM mails "
                                "WHERE hash=?", (digest,)).fetchone()
@@ -367,6 +396,8 @@ def read(target):
         "text_pages": len(pages),
         "pages": pages,
     }
+    if found["summary"]:
+        answer["summary"] = found["summary"]
     if found["mail"]:
         (message_id, thread, subject, sender, recipients, sent,
          mailboxes, removed) = found["mail"]
@@ -404,8 +435,9 @@ def expression(query):
     return " ".join(out)
 
 
-def export(path):
-    store.export(DATABASE, path)
+def export(path, android=False):
+    configured = roots() if android and ROOTS.exists() else None
+    store.export(DATABASE, path, android=android, roots=configured)
 
 
 def find(query, limit=20):
@@ -428,6 +460,8 @@ def find(query, limit=20):
 def main(argv):
     if argv == ["ingest"]:
         ingest()
+    elif len(argv) == 3 and argv[:2] == ["export", "--android"]:
+        export(argv[2], android=True)
     elif argv and argv[0] == "export" and len(argv) == 2:
         export(argv[1])
     elif len(argv) == 2 and argv[0] == "read":

@@ -7,6 +7,7 @@ carried it, and outlives that mail's content. The located view adds a virtual
 location for every part whose carrying message is still on disk.
 """
 import hashlib
+import json
 import os
 import sqlite3
 import sys
@@ -29,7 +30,7 @@ LABEL = f"""CASE WHEN d.kind = 'mail' THEN 'mail'
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS documents(
-    hash TEXT PRIMARY KEY, pages INTEGER,
+    hash TEXT PRIMARY KEY, pages INTEGER, summary TEXT,
     kind TEXT NOT NULL DEFAULT 'file' CHECK(kind IN ('file', 'text', 'mail'))) STRICT;
 CREATE TABLE IF NOT EXISTS paths(
     path TEXT PRIMARY KEY,
@@ -97,6 +98,18 @@ BEGIN
 END;
 """
 
+SUMMARY_TRIGGERS = """
+CREATE TRIGGER IF NOT EXISTS texts_summary_insert AFTER INSERT ON texts BEGIN
+    UPDATE documents SET summary=NULL WHERE hash=new.hash;
+END;
+CREATE TRIGGER IF NOT EXISTS texts_summary_update AFTER UPDATE OF text ON texts BEGIN
+    UPDATE documents SET summary=NULL WHERE hash=old.hash;
+END;
+CREATE TRIGGER IF NOT EXISTS texts_summary_delete AFTER DELETE ON texts BEGIN
+    UPDATE documents SET summary=NULL WHERE hash=old.hash;
+END;
+"""
+
 
 def connect(path):
     Path(path).parent.mkdir(parents=True, exist_ok=True)
@@ -106,6 +119,10 @@ def connect(path):
     conn.load_extension(os.environ["SQLITE_VEC_LIB"])
     conn.enable_load_extension(False)
     conn.executescript(SCHEMA)
+    columns = {row[1] for row in conn.execute("PRAGMA table_info(documents)")}
+    if "summary" not in columns:
+        conn.execute("ALTER TABLE documents ADD COLUMN summary TEXT")
+    conn.executescript(SUMMARY_TRIGGERS)
     ensure_vector_trigger(conn)
     conn.commit()
     return conn
@@ -210,6 +227,34 @@ def pending(conn, work):
         GROUP BY d.hash
         HAVING d.pages IS NULL OR d.pages > (SELECT COUNT(*) FROM {table} WHERE {table}.hash = d.hash)
         ORDER BY MIN(l.path)""").fetchall()
+
+
+def pending_summaries(conn):
+    """Live non-mail documents whose complete, nonempty text has no summary."""
+    return conn.execute("""
+        SELECT d.hash, MIN(l.path)
+        FROM documents d JOIN located l ON l.hash = d.hash
+        WHERE d.kind != 'mail' AND d.summary IS NULL AND l.gone IS NULL
+          AND d.pages > 0
+          AND d.pages = (SELECT COUNT(*) FROM texts t WHERE t.hash = d.hash)
+          AND EXISTS (SELECT 1 FROM texts t
+                      WHERE t.hash = d.hash AND length(trim(t.text)) > 0)
+        GROUP BY d.hash
+        ORDER BY MIN(l.path)""").fetchall()
+
+
+def document_text(conn, digest):
+    return conn.execute(
+        "SELECT page, text FROM texts WHERE hash=? ORDER BY page", (digest,)).fetchall()
+
+
+def document_summary(conn, digest):
+    row = conn.execute("SELECT summary FROM documents WHERE hash=?", (digest,)).fetchone()
+    return row[0] if row else None
+
+
+def add_summary(conn, digest, summary):
+    conn.execute("UPDATE documents SET summary=? WHERE hash=?", (summary, digest))
 
 
 def embedded_pages(conn, digest):
@@ -360,15 +405,15 @@ def resolve(conn, target):
 
 def document(conn, path):
     """One document by location: metadata, all known locations, and page texts."""
-    row = conn.execute(f"""SELECT l.hash, d.pages, l.size, l.mtime_ns, {LABEL}
+    row = conn.execute(f"""SELECT l.hash, d.pages, d.summary, l.size, l.mtime_ns, {LABEL}
                            FROM located l LEFT JOIN documents d ON d.hash = l.hash
                            WHERE l.path=?""", (path,)).fetchone()
     if row is None:
         raise SystemExit(f"not indexed: {path}; run ingest first")
-    digest, count, size, mtime_ns, kind = row
+    digest, count, summary, size, mtime_ns, kind = row
     return {
         "hash": digest, "kind": kind, "page_count": count, "size": size,
-        "mtime_ns": mtime_ns,
+        "summary": summary, "mtime_ns": mtime_ns,
         "mail": conn.execute(
             "SELECT message_id, thread, subject, sender, recipients, sent, mailboxes, removed "
             "FROM mails WHERE hash=?", (digest,)).fetchone(),
@@ -491,8 +536,45 @@ def closest(conn, vector, k, scope):
         ORDER BY v.distance""", (blob, k)).fetchall()
 
 
-def export(source_path, target_path):
-    """A slim copy of the index, every vector quantized to int8."""
+def canonical_roots(roots):
+    """Resolved root directories in configuration order, without duplicates."""
+    seen = []
+    for root in roots or ():
+        path = Path(root).resolve()
+        if path not in seen:
+            seen.append(path)
+    return seen
+
+
+def relative_under(path, root):
+    """Path below root, using / separators; None when root does not contain it."""
+    try:
+        relative = Path(path).resolve().relative_to(root)
+    except ValueError:
+        return None
+    return relative.as_posix()
+
+
+def document_path_rows(conn, roots):
+    """(path, root, relative) for every filed location under a known root."""
+    resolved = canonical_roots(roots)
+    rows = []
+    for (path,) in conn.execute("SELECT path FROM paths WHERE origin='scan' ORDER BY path"):
+        matches = [(root, relative) for root in resolved
+                   if (relative := relative_under(path, root)) is not None]
+        if matches:
+            root, relative = max(matches, key=lambda item: len(str(item[0])))
+            rows.append((path, str(root), relative))
+    return resolved, rows
+
+
+def export(source_path, target_path, android=False, roots=None):
+    """A slim copy of the index, every vector quantized to int8.
+
+    An Android export also records the indexed roots and each filed path's path
+    below its root, so the phone can walk a SAF tree without knowing the Mac's
+    absolute layout.
+    """
     src = sqlite3.connect(Path(source_path).resolve().as_uri() + "?mode=ro", uri=True,
                           timeout=30)
     src.enable_load_extension(True)
@@ -512,13 +594,33 @@ def export(source_path, target_path):
     dst.enable_load_extension(False)
     src.backup(dst)
     dst.execute("DROP TABLE page_vectors")
-    dst.execute("CREATE VIRTUAL TABLE page_vectors USING vec0("
-                f"embedding int8[{width}] distance_metric=cosine)")
+    if android:
+        dst.execute("CREATE TABLE page_vectors("
+                    "rowid INTEGER PRIMARY KEY, embedding BLOB NOT NULL) STRICT")
+    else:
+        dst.execute("CREATE VIRTUAL TABLE page_vectors USING vec0("
+                    f"embedding int8[{width}] distance_metric=cosine)")
     for rowid, blob in src.execute(
             "SELECT rowid, embedding FROM page_vectors ORDER BY rowid"):
-        dst.execute("INSERT INTO page_vectors(rowid, embedding) VALUES (?, vec_int8(?))",
-                    (rowid, quantized(array("f", blob))))
+        vector = quantized(array("f", blob))
+        if android:
+            dst.execute("INSERT INTO page_vectors(rowid, embedding) VALUES (?,?)",
+                        (rowid, vector))
+        else:
+            dst.execute("INSERT INTO page_vectors(rowid, embedding) "
+                        "VALUES (?, vec_int8(?))", (rowid, vector))
     dst.execute("INSERT OR REPLACE INTO meta VALUES ('vectors', 'int8')")
+    if android:
+        resolved, rows = document_path_rows(src, roots)
+        dst.execute("DROP TABLE IF EXISTS document_paths")
+        dst.execute("CREATE TABLE document_paths("
+                    "path TEXT PRIMARY KEY, root TEXT NOT NULL, "
+                    "relative TEXT NOT NULL) STRICT")
+        dst.executemany("INSERT INTO document_paths(path, root, relative) VALUES (?,?,?)",
+                        rows)
+        dst.execute("INSERT OR REPLACE INTO meta VALUES ('document_roots', ?)",
+                    (json.dumps([str(root) for root in resolved], ensure_ascii=False),))
+        dst.execute("INSERT OR REPLACE INTO meta VALUES ('layout', 'android-1')")
     dst.commit()
     dst.execute("VACUUM")
     dst.commit()

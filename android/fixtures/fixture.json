@@ -1,0 +1,46 @@
+{
+  "database": "ragu-fixture.db",
+  "embedder": "Qwen3-VL-Embedding-8B-8bit-mlx",
+  "dimensions": 4096,
+  "vectors": {
+    "tax": {
+      "0": 1.0
+    },
+    "tax-second": {
+      "0": 0.95,
+      "3": 0.05
+    },
+    "lease": {
+      "1": 1.0
+    },
+    "invoice": {
+      "2": 1.0
+    },
+    "other": {
+      "3": 1.0
+    }
+  },
+  "queries": [
+    {
+      "id": "es-tax",
+      "language": "es",
+      "question": "¿Cuál es el resultado de mi declaración de la renta de 2024?",
+      "vector": "tax",
+      "expected_path": "/fixture/documents/Impuestos/Renta-2024.pdf"
+    },
+    {
+      "id": "de-lease",
+      "language": "de",
+      "question": "Welche Kaution steht im Mietvertrag?",
+      "vector": "lease",
+      "expected_path": "/fixture/documents/Wohnung/Mietvertrag.pdf"
+    },
+    {
+      "id": "en-invoice",
+      "language": "en",
+      "question": "What is the total due on the consulting invoice?",
+      "vector": "invoice",
+      "expected_path": "/fixture/Mail/invoice.eml"
+    }
+  ]
+}
